@@ -3,18 +3,26 @@
 importScripts('data/names.js', 'hotmail-utils.js', 'content/activation-utils.js');
 
 const {
+  HOTMAIL_PLUS_TAG_ADDRESS_MODE,
   buildHotmailGraphMessagesUrl,
   extractVerificationCodeFromMessage,
+  findHotmailAccountIdentity,
   filterHotmailAccountsByUsage,
+  getHotmailAccountIdentities,
   getLatestHotmailMessage,
+  hasUsedHotmailIdentity,
   getHotmailGraphRequestConfig,
   getHotmailVerificationPollConfig,
   getHotmailVerificationRequestTimestamp,
+  messageTargetsRecipient,
+  normalizeHotmailAccount: normalizeHotmailAccountRecord,
   normalizeHotmailMailApiMessages,
+  patchHotmailAccountIdentity,
   pickHotmailAccountForRun,
   pickVerificationMessage,
   pickVerificationMessageWithFallback,
   pickVerificationMessageWithTimeFallback,
+  resetUsedHotmailIdentities,
   shouldClearHotmailCurrentSelection,
 } = self.HotmailUtils;
 const {
@@ -40,8 +48,11 @@ const AUTO_RUN_ALARM_NAME = 'scheduled-auto-run';
 const AUTO_RUN_DELAY_MIN_MINUTES = 1;
 const AUTO_RUN_DELAY_MAX_MINUTES = 1440;
 const DEFAULT_LOCAL_CPA_STEP9_MODE = 'submit';
+const HOTMAIL_TOKEN_HEADER_RULE_ID = 91001;
 
 initializeSessionStorageAccess();
+
+let hotmailTokenHeaderRulePromise = null;
 
 // ============================================================
 // 状态管理（chrome.storage.session + chrome.storage.local）
@@ -70,6 +81,8 @@ const PERSISTED_SETTING_DEFAULTS = {
 };
 
 const PERSISTED_SETTING_KEYS = Object.keys(PERSISTED_SETTING_DEFAULTS);
+const SETTINGS_EXPORT_SCHEMA_VERSION = 1;
+const SETTINGS_EXPORT_FILENAME_PREFIX = 'multipage-settings';
 
 const DEFAULT_STATE = {
   currentStep: 0, // 当前流程执行到的步骤编号。
@@ -104,6 +117,7 @@ const DEFAULT_STATE = {
   signupVerificationRequestedAt: null,
   loginVerificationRequestedAt: null,
   currentHotmailAccountId: null,
+  currentHotmailAliasId: null,
 };
 
 function normalizeAutoRunDelayMinutes(value) {
@@ -141,6 +155,24 @@ function normalizeEmailGenerator(value = '') {
   return String(value || '').trim().toLowerCase() === 'cloudflare' ? 'cloudflare' : 'duck';
 }
 
+function normalizePanelMode(value = '') {
+  return String(value || '').trim().toLowerCase() === 'sub2api' ? 'sub2api' : 'cpa';
+}
+
+function normalizeMailProvider(value = '') {
+  const normalized = String(value || '').trim().toLowerCase();
+  switch (normalized) {
+    case HOTMAIL_PROVIDER:
+    case '163':
+    case '163-vip':
+    case 'qq':
+    case 'inbucket':
+      return normalized;
+    default:
+      return PERSISTED_SETTING_DEFAULTS.mailProvider;
+  }
+}
+
 function normalizeLocalCpaStep9Mode(value = '') {
   return String(value || '').trim().toLowerCase() === 'bypass'
     ? 'bypass'
@@ -157,18 +189,99 @@ function normalizeCloudflareDomain(rawValue = '') {
   return value;
 }
 
+function normalizeCloudflareDomains(values) {
+  const normalizedDomains = [];
+  const seen = new Set();
+
+  for (const value of Array.isArray(values) ? values : []) {
+    const normalized = normalizeCloudflareDomain(value);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    normalizedDomains.push(normalized);
+  }
+
+  return normalizedDomains;
+}
+
+function normalizePersistentSettingValue(key, value) {
+  switch (key) {
+    case 'panelMode':
+      return normalizePanelMode(value);
+    case 'vpsUrl':
+      return String(value || '').trim();
+    case 'vpsPassword':
+      return String(value || '');
+    case 'localCpaStep9Mode':
+      return normalizeLocalCpaStep9Mode(value);
+    case 'sub2apiUrl':
+      return String(value || '').trim();
+    case 'sub2apiEmail':
+      return String(value || '').trim();
+    case 'sub2apiPassword':
+      return String(value || '');
+    case 'sub2apiGroupName':
+      return String(value || '').trim();
+    case 'customPassword':
+      return String(value || '');
+    case 'autoRunSkipFailures':
+    case 'autoRunDelayEnabled':
+      return Boolean(value);
+    case 'autoRunDelayMinutes':
+      return normalizeAutoRunDelayMinutes(value);
+    case 'mailProvider':
+      return normalizeMailProvider(value);
+    case 'emailGenerator':
+      return normalizeEmailGenerator(value);
+    case 'inbucketHost':
+      return String(value || '').trim();
+    case 'inbucketMailbox':
+      return String(value || '').trim();
+    case 'cloudflareDomain':
+      return normalizeCloudflareDomain(value);
+    case 'cloudflareDomains':
+      return normalizeCloudflareDomains(value);
+    case 'hotmailAccounts':
+      return normalizeHotmailAccounts(value);
+    default:
+      return value;
+  }
+}
+
+function buildPersistentSettingsPayload(input = {}, options = {}) {
+  const { fillDefaults = false, requireKnownKeys = false } = options;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('\u914d\u7f6e\u5185\u5bb9\u683c\u5f0f\u65e0\u6548\u3002');
+  }
+
+  const payload = {};
+  let matchedKeyCount = 0;
+  for (const key of PERSISTED_SETTING_KEYS) {
+    if (input[key] !== undefined) {
+      payload[key] = normalizePersistentSettingValue(key, input[key]);
+      matchedKeyCount += 1;
+    } else if (fillDefaults) {
+      payload[key] = normalizePersistentSettingValue(key, PERSISTED_SETTING_DEFAULTS[key]);
+    }
+  }
+
+  if (requireKnownKeys && matchedKeyCount === 0) {
+    throw new Error('\u914d\u7f6e\u6587\u4ef6\u4e2d\u6ca1\u6709\u53ef\u8bc6\u522b\u7684\u914d\u7f6e\u5185\u5bb9\u3002');
+  }
+
+  if (payload.cloudflareDomains) {
+    const domains = normalizeCloudflareDomains(payload.cloudflareDomains);
+    if (payload.cloudflareDomain && !domains.includes(payload.cloudflareDomain)) {
+      domains.unshift(payload.cloudflareDomain);
+    }
+    payload.cloudflareDomains = domains;
+  }
+
+  return payload;
+}
+
 async function getPersistedSettings() {
   const stored = await chrome.storage.local.get(PERSISTED_SETTING_KEYS);
-  return {
-    ...PERSISTED_SETTING_DEFAULTS,
-    ...stored,
-    autoRunSkipFailures: Boolean(stored.autoRunSkipFailures ?? PERSISTED_SETTING_DEFAULTS.autoRunSkipFailures),
-    autoRunDelayEnabled: Boolean(stored.autoRunDelayEnabled ?? PERSISTED_SETTING_DEFAULTS.autoRunDelayEnabled),
-    autoRunDelayMinutes: normalizeAutoRunDelayMinutes(stored.autoRunDelayMinutes ?? PERSISTED_SETTING_DEFAULTS.autoRunDelayMinutes),
-    emailGenerator: normalizeEmailGenerator(stored.emailGenerator ?? PERSISTED_SETTING_DEFAULTS.emailGenerator),
-    localCpaStep9Mode: normalizeLocalCpaStep9Mode(stored.localCpaStep9Mode ?? PERSISTED_SETTING_DEFAULTS.localCpaStep9Mode),
-    hotmailAccounts: normalizeHotmailAccounts(stored.hotmailAccounts),
-  };
+  return buildPersistentSettingsPayload(stored, { fillDefaults: true });
 }
 
 async function getState() {
@@ -200,26 +313,75 @@ async function setState(updates) {
 }
 
 async function setPersistentSettings(updates) {
-  const persistedUpdates = {};
-  for (const key of PERSISTED_SETTING_KEYS) {
-    if (updates[key] !== undefined) {
-      if (key === 'autoRunSkipFailures' || key === 'autoRunDelayEnabled') {
-        persistedUpdates[key] = Boolean(updates[key]);
-      } else if (key === 'autoRunDelayMinutes') {
-        persistedUpdates[key] = normalizeAutoRunDelayMinutes(updates[key]);
-      } else if (key === 'localCpaStep9Mode') {
-        persistedUpdates[key] = normalizeLocalCpaStep9Mode(updates[key]);
-      } else if (key === 'hotmailAccounts') {
-        persistedUpdates[key] = normalizeHotmailAccounts(updates[key]);
-      } else {
-        persistedUpdates[key] = updates[key];
-      }
-    }
-  }
+  const persistedUpdates = buildPersistentSettingsPayload(updates);
 
   if (Object.keys(persistedUpdates).length > 0) {
     await chrome.storage.local.set(persistedUpdates);
   }
+}
+
+function buildSettingsExportFilename(date = new Date()) {
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${SETTINGS_EXPORT_FILENAME_PREFIX}-${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}.json`;
+}
+
+async function exportSettingsBundle() {
+  const settings = await getPersistedSettings();
+  const bundle = {
+    schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+    exportedAt: new Date().toISOString(),
+    extensionVersion: chrome.runtime.getManifest().version,
+    settings,
+  };
+
+  return {
+    fileName: buildSettingsExportFilename(),
+    fileContent: JSON.stringify(bundle, null, 2),
+  };
+}
+
+async function importSettingsBundle(configBundle) {
+  const state = await ensureManualInteractionAllowed('\u5bfc\u5165\u914d\u7f6e');
+  if (Object.values(state.stepStatuses || {}).some((status) => status === 'running')) {
+    throw new Error('\u5f53\u524d\u6709\u6b65\u9aa4\u6b63\u5728\u6267\u884c\uff0c\u65e0\u6cd5\u5bfc\u5165\u914d\u7f6e\u3002');
+  }
+  if (!configBundle || typeof configBundle !== 'object' || Array.isArray(configBundle)) {
+    throw new Error('\u914d\u7f6e\u6587\u4ef6\u5185\u5bb9\u65e0\u6548\u3002');
+  }
+
+  const schemaVersion = Number(configBundle.schemaVersion);
+  if (schemaVersion !== SETTINGS_EXPORT_SCHEMA_VERSION) {
+    throw new Error(`\u4ec5\u652f\u6301\u5bfc\u5165 schemaVersion=${SETTINGS_EXPORT_SCHEMA_VERSION} \u7684\u914d\u7f6e\u6587\u4ef6\u3002`);
+  }
+  if (!configBundle.settings || typeof configBundle.settings !== 'object' || Array.isArray(configBundle.settings)) {
+    throw new Error('\u914d\u7f6e\u6587\u4ef6\u7f3a\u5c11 settings \u914d\u7f6e\u6bb5\u3002');
+  }
+
+  const importedSettings = buildPersistentSettingsPayload(configBundle.settings, {
+    fillDefaults: true,
+    requireKnownKeys: true,
+  });
+
+  await setPersistentSettings(importedSettings);
+
+  const sessionUpdates = {
+    ...importedSettings,
+    currentHotmailAccountId: null,
+    currentHotmailAliasId: null,
+  };
+  if (importedSettings.mailProvider === HOTMAIL_PROVIDER) {
+    sessionUpdates.email = null;
+  }
+
+  await setState(sessionUpdates);
+  broadcastDataUpdate({
+    ...importedSettings,
+    currentHotmailAccountId: null,
+    currentHotmailAliasId: null,
+    ...(sessionUpdates.email !== undefined ? { email: sessionUpdates.email } : {}),
+  });
+
+  return getState();
 }
 
 function broadcastDataUpdate(payload) {
@@ -298,26 +460,7 @@ function generatePassword() {
 }
 
 function normalizeHotmailAccount(account = {}) {
-  const normalizedLastAuthAt = Number.isFinite(Number(account.lastAuthAt)) ? Number(account.lastAuthAt) : 0;
-  const normalizedStatus = String(
-    account.status
-    || (normalizedLastAuthAt > 0 || account.accessToken ? 'authorized' : 'pending')
-  );
-  return {
-    id: String(account.id || crypto.randomUUID()),
-    email: String(account.email || '').trim(),
-    password: String(account.password || ''),
-    clientId: String(account.clientId || '').trim(),
-    accessToken: String(account.accessToken || ''),
-    refreshToken: String(account.refreshToken || ''),
-    expiresAt: Number.isFinite(Number(account.expiresAt)) ? Number(account.expiresAt) : 0,
-    status: normalizedStatus,
-    enabled: account.enabled !== undefined ? Boolean(account.enabled) : true,
-    used: Boolean(account.used),
-    lastUsedAt: Number.isFinite(Number(account.lastUsedAt)) ? Number(account.lastUsedAt) : 0,
-    lastAuthAt: normalizedLastAuthAt,
-    lastError: String(account.lastError || ''),
-  };
+  return normalizeHotmailAccountRecord(account || {});
 }
 
 function normalizeHotmailAccounts(accounts) {
@@ -334,6 +477,41 @@ function normalizeHotmailAccounts(accounts) {
 
 function findHotmailAccount(accounts, accountId) {
   return normalizeHotmailAccounts(accounts).find((account) => account.id === accountId) || null;
+}
+
+function findHotmailAlias(account, aliasId) {
+  return findHotmailAccountIdentity(account, aliasId) || null;
+}
+
+function getHotmailIdentityEmail(account, alias) {
+  return String(alias?.email || account?.email || '').trim();
+}
+
+function isHotmailIdentityAllocatable(account, alias) {
+  return Boolean(account)
+    && Boolean(alias)
+    && account.status === 'authorized'
+    && Boolean(account.refreshToken)
+    && !alias.used;
+}
+
+async function clearCurrentHotmailSelection(stateOrProvider = null, options = {}) {
+  const { syncEmail = true } = options;
+  const state = stateOrProvider && typeof stateOrProvider === 'object'
+    ? stateOrProvider
+    : await getState();
+
+  await setState({
+    currentHotmailAccountId: null,
+    currentHotmailAliasId: null,
+  });
+  broadcastDataUpdate({
+    currentHotmailAccountId: null,
+    currentHotmailAliasId: null,
+  });
+  if (syncEmail && isHotmailProvider(state)) {
+    await setEmailState(null);
+  }
 }
 
 function isHotmailProvider(stateOrProvider) {
@@ -390,40 +568,54 @@ async function deleteHotmailAccount(accountId) {
   await syncHotmailAccounts(nextAccounts);
 
   if (state.currentHotmailAccountId === accountId) {
-    await setState({ currentHotmailAccountId: null });
-    if (isHotmailProvider(state)) {
-      await setEmailState(null);
-    }
-    broadcastDataUpdate({ currentHotmailAccountId: null });
+    await clearCurrentHotmailSelection(state, { syncEmail: true });
   }
 }
 
 async function deleteHotmailAccounts(mode = 'all') {
   const state = await getState();
   const accounts = normalizeHotmailAccounts(state.hotmailAccounts);
-  const targets = filterHotmailAccountsByUsage(accounts, mode);
-  const targetIds = new Set(targets.map((account) => account.id));
-  const nextAccounts = mode === 'used'
-    ? accounts.filter((account) => !targetIds.has(account.id))
-    : [];
+  if (mode === 'used') {
+    const targets = filterHotmailAccountsByUsage(accounts, mode);
+    let resetCount = 0;
+    const nextAccounts = accounts.map((account) => {
+      if (!hasUsedHotmailIdentity(account)) {
+        return account;
+      }
+      resetCount += getHotmailAccountIdentities(account, { includeUsed: true })
+        .filter((identity) => identity.used)
+        .length;
+      return resetUsedHotmailIdentities(account);
+    });
 
-  await syncHotmailAccounts(nextAccounts);
+    await syncHotmailAccounts(nextAccounts);
 
-  if (state.currentHotmailAccountId && targetIds.has(state.currentHotmailAccountId)) {
-    await setState({ currentHotmailAccountId: null });
-    if (isHotmailProvider(state)) {
-      await setEmailState(null);
+    if (state.currentHotmailAccountId) {
+      const currentAccount = findHotmailAccount(nextAccounts, state.currentHotmailAccountId);
+      if (currentAccount && shouldClearHotmailCurrentSelection(currentAccount, state.currentHotmailAliasId)) {
+        await clearCurrentHotmailSelection(state, { syncEmail: true });
+      }
     }
-    broadcastDataUpdate({ currentHotmailAccountId: null });
+
+    return {
+      deletedCount: resetCount,
+      remainingCount: nextAccounts.length,
+    };
+  }
+
+  await syncHotmailAccounts([]);
+  if (state.currentHotmailAccountId) {
+    await clearCurrentHotmailSelection(state, { syncEmail: true });
   }
 
   return {
-    deletedCount: targets.length,
-    remainingCount: nextAccounts.length,
+    deletedCount: accounts.length,
+    remainingCount: 0,
   };
 }
 
-async function patchHotmailAccount(accountId, updates = {}) {
+async function patchHotmailAccount(accountId, updates = {}, options = {}) {
+  const { aliasId = null } = options;
   const state = await getState();
   const accounts = normalizeHotmailAccounts(state.hotmailAccounts);
   const account = findHotmailAccount(accounts, accountId);
@@ -431,27 +623,40 @@ async function patchHotmailAccount(accountId, updates = {}) {
     throw new Error('未找到对应的 Hotmail 账号。');
   }
 
-  const nextAccount = normalizeHotmailAccount({
-    ...account,
-    ...updates,
-    id: account.id,
-  });
+  let nextAccount = null;
+  if (aliasId) {
+    const targetAlias = findHotmailAlias(account, aliasId);
+    if (!targetAlias) {
+      throw new Error('未找到对应的 Hotmail 别名。');
+    }
+    nextAccount = patchHotmailAccountIdentity(account, aliasId, updates);
+  } else {
+    nextAccount = normalizeHotmailAccount({
+      ...account,
+      ...updates,
+      id: account.id,
+    });
+  }
 
   await syncHotmailAccounts(accounts.map((item) => (item.id === account.id ? nextAccount : item)));
 
-  if (state.currentHotmailAccountId === account.id && shouldClearHotmailCurrentSelection(nextAccount)) {
-    await setState({ currentHotmailAccountId: null });
-    broadcastDataUpdate({ currentHotmailAccountId: null });
-    if (isHotmailProvider(state)) {
-      await setEmailState(null);
-    }
+  if (state.currentHotmailAccountId === account.id
+    && shouldClearHotmailCurrentSelection(nextAccount, state.currentHotmailAliasId)) {
+    await clearCurrentHotmailSelection(state, { syncEmail: true });
   }
 
   return nextAccount;
 }
 
-async function setCurrentHotmailAccount(accountId, options = {}) {
-  const { markUsed = false, syncEmail = true } = options;
+async function setCurrentHotmailIdentity(accountId, options = {}) {
+  const {
+    aliasId = null,
+    syncEmail = true,
+    touchLastUsedAt = false,
+    requireAvailable = false,
+    preferNextAvailable = false,
+    allowUsedFallback = true,
+  } = options;
   const state = await getState();
   const accounts = normalizeHotmailAccounts(state.hotmailAccounts);
   const account = findHotmailAccount(accounts, accountId);
@@ -459,47 +664,89 @@ async function setCurrentHotmailAccount(accountId, options = {}) {
     throw new Error('未找到对应的 Hotmail 账号。');
   }
 
-  if (markUsed) {
-    account.lastUsedAt = Date.now();
-    await syncHotmailAccounts(accounts.map((item) => (item.id === account.id ? account : item)));
+  let selectedAlias = aliasId ? findHotmailAlias(account, aliasId) : null;
+  if (!selectedAlias && preferNextAvailable) {
+    selectedAlias = pickHotmailAccountForRun([account], {})?.alias || null;
+  }
+  if (!selectedAlias && allowUsedFallback) {
+    selectedAlias = findHotmailAlias(account, null);
+  }
+  if (!selectedAlias) {
+    throw new Error('该 Hotmail 账号没有可用的地址身份。');
+  }
+  if (requireAvailable && selectedAlias.used) {
+    throw new Error(`Hotmail 地址 ${getHotmailIdentityEmail(account, selectedAlias)} 已被标记为已用。`);
   }
 
-  await setState({ currentHotmailAccountId: account.id });
-  broadcastDataUpdate({ currentHotmailAccountId: account.id });
-  if (syncEmail) {
-    await setEmailState(account.email || null);
+  let nextAccount = account;
+  if (touchLastUsedAt) {
+    nextAccount = patchHotmailAccountIdentity(account, selectedAlias.id, {
+      lastUsedAt: Date.now(),
+    });
+    await syncHotmailAccounts(accounts.map((item) => (item.id === account.id ? nextAccount : item)));
   }
-  return account;
+
+  const nextAlias = findHotmailAlias(nextAccount, selectedAlias.id) || selectedAlias;
+  await setState({
+    currentHotmailAccountId: nextAccount.id,
+    currentHotmailAliasId: nextAlias.id,
+  });
+  broadcastDataUpdate({
+    currentHotmailAccountId: nextAccount.id,
+    currentHotmailAliasId: nextAlias.id,
+  });
+
+  if (syncEmail) {
+    await setEmailState(getHotmailIdentityEmail(nextAccount, nextAlias) || null);
+  }
+  return {
+    account: nextAccount,
+    alias: nextAlias,
+    email: getHotmailIdentityEmail(nextAccount, nextAlias),
+  };
 }
 
 async function ensureHotmailAccountForFlow(options = {}) {
-  const { allowAllocate = true, markUsed = false, preferredAccountId = null } = options;
+  const {
+    allowAllocate = true,
+    touchLastUsedAt = false,
+    preferredAccountId = null,
+    preferredAliasId = null,
+  } = options;
   const state = await getState();
   const accounts = normalizeHotmailAccounts(state.hotmailAccounts);
-  const isAccountAllocatable = (candidate) => Boolean(candidate)
-    && candidate.status === 'authorized'
-    && !candidate.used
-    && Boolean(candidate.refreshToken);
+  let selected = null;
 
-  let account = null;
   if (preferredAccountId) {
-    account = findHotmailAccount(accounts, preferredAccountId);
-  }
-  if (!account && state.currentHotmailAccountId) {
-    account = findHotmailAccount(accounts, state.currentHotmailAccountId);
-  }
-  if ((!account || !isAccountAllocatable(account)) && allowAllocate) {
-    account = pickHotmailAccountForRun(accounts, {});
+    const preferredAccount = findHotmailAccount(accounts, preferredAccountId);
+    const preferredAlias = preferredAccount ? findHotmailAlias(preferredAccount, preferredAliasId) : null;
+    if (isHotmailIdentityAllocatable(preferredAccount, preferredAlias)) {
+      selected = { account: preferredAccount, alias: preferredAlias };
+    }
   }
 
-  if (!account) {
-    throw new Error('没有可用的 Hotmail 账号。请先在侧边栏添加至少一个带刷新令牌（refresh token）的账号。');
-  }
-  if (!isAccountAllocatable(account)) {
-    throw new Error(`Hotmail 账号 ${account.email || account.id} 尚未就绪，无法读取邮件。`);
+  if (!selected && state.currentHotmailAccountId && state.currentHotmailAliasId) {
+    const currentAccount = findHotmailAccount(accounts, state.currentHotmailAccountId);
+    const currentAlias = currentAccount ? findHotmailAlias(currentAccount, state.currentHotmailAliasId) : null;
+    if (isHotmailIdentityAllocatable(currentAccount, currentAlias)) {
+      selected = { account: currentAccount, alias: currentAlias };
+    }
   }
 
-  return setCurrentHotmailAccount(account.id, { markUsed, syncEmail: true });
+  if (!selected && allowAllocate) {
+    selected = pickHotmailAccountForRun(accounts, {});
+  }
+
+  if (!selected) {
+    throw new Error('没有可用的 Hotmail 地址身份。请先添加并校验至少一个可收信账号，或重置已用别名状态。');
+  }
+
+  return setCurrentHotmailIdentity(selected.account.id, {
+    aliasId: selected.alias.id,
+    syncEmail: true,
+    touchLastUsedAt,
+    requireAvailable: true,
+  });
 }
 
 async function requestHotmailMailApiLegacy(account, mailbox = 'INBOX') {
@@ -602,29 +849,84 @@ function isHotmailAccessTokenUsable(account, now = Date.now()) {
     && Number(account?.expiresAt || 0) > now + 60_000;
 }
 
-async function refreshHotmailAccessToken(account) {
-  if (!account?.email) {
-    throw new Error('Hotmail 账号缺少邮箱地址。');
-  }
-  if (!account?.clientId) {
-    throw new Error(`Hotmail 账号 ${account.email || account.id} 缺少客户端 ID。`);
-  }
-  if (!account?.refreshToken) {
-    throw new Error(`Hotmail 账号 ${account.email || account.id} 缺少刷新令牌（refresh token）。`);
+async function installHotmailTokenHeaderRule() {
+  if (!chrome.declarativeNetRequest?.updateSessionRules) {
+    return false;
   }
 
-  const { timeoutMs, scopes, tokenUrl } = getHotmailGraphRequestConfig();
+  const tabIdNone = Number.isInteger(chrome.tabs?.TAB_ID_NONE)
+    ? chrome.tabs.TAB_ID_NONE
+    : -1;
+  const rule = {
+    id: HOTMAIL_TOKEN_HEADER_RULE_ID,
+    priority: 1,
+    action: {
+      type: 'modifyHeaders',
+      requestHeaders: [
+        {
+          header: 'origin',
+          operation: 'remove',
+        },
+      ],
+    },
+    condition: {
+      urlFilter: '||login.microsoftonline.com/',
+      requestMethods: ['post'],
+      resourceTypes: ['xmlhttprequest', 'other'],
+      tabIds: [tabIdNone],
+    },
+  };
+
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [HOTMAIL_TOKEN_HEADER_RULE_ID],
+      addRules: [rule],
+    });
+    return true;
+  } catch (error) {
+    console.warn(LOG_PREFIX, `Failed to install Hotmail token header rule: ${error?.message || error}`);
+    hotmailTokenHeaderRulePromise = null;
+    return false;
+  }
+}
+
+function ensureHotmailTokenHeaderRule() {
+  if (!hotmailTokenHeaderRulePromise) {
+    hotmailTokenHeaderRulePromise = installHotmailTokenHeaderRule();
+  }
+  return hotmailTokenHeaderRulePromise;
+}
+
+function isHotmailCrossOriginTokenError(rawErrorText) {
+  return typeof rawErrorText === 'string' && /AADSTS90023\d*/i.test(rawErrorText);
+}
+
+function extractHotmailTokenErrorText(payload, fallbackText) {
+  return payload?.error_description
+    || payload?.error?.message
+    || payload?.error
+    || payload?.message
+    || fallbackText;
+}
+
+async function requestHotmailTokenRefreshAttempt(account, attemptConfig, timeoutMs) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs);
   const formData = new URLSearchParams();
+
   formData.set('client_id', account.clientId);
   formData.set('grant_type', 'refresh_token');
   formData.set('refresh_token', account.refreshToken);
-  formData.set('scope', scopes.join(' '));
+  if (attemptConfig.scope) {
+    formData.set('scope', attemptConfig.scope);
+  }
+  if (attemptConfig.redirectUri) {
+    formData.set('redirect_uri', attemptConfig.redirectUri);
+  }
 
   let response;
   try {
-    response = await fetch(tokenUrl, {
+    response = await fetch(attemptConfig.tokenUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -632,14 +934,6 @@ async function refreshHotmailAccessToken(account) {
       body: formData.toString(),
       signal: controller.signal,
     });
-  } catch (err) {
-    const error = new Error(
-      err?.name === 'AbortError'
-        ? `Hotmail 令牌刷新超时（>${Math.round(timeoutMs / 1000)} 秒）`
-        : `Hotmail 令牌刷新失败：${err.message}`
-    );
-    error.code = 'HOTMAIL_TOKEN_REFRESH_FAILED';
-    throw error;
   } finally {
     clearTimeout(timeoutId);
   }
@@ -652,23 +946,111 @@ async function refreshHotmailAccessToken(account) {
     payload = { raw: text };
   }
 
-  if (!response.ok || !payload?.access_token) {
-    const errorText = payload?.error_description || payload?.error?.message || payload?.error || payload?.message || text || `HTTP ${response.status}`;
-    const error = new Error(`Hotmail 令牌刷新失败：${errorText}`);
+  return {
+    ok: response.ok && Boolean(payload?.access_token),
+    status: response.status,
+    payload,
+    text,
+  };
+}
+
+function buildHotmailRefreshFailureError(attemptFailures, timeoutMs) {
+  const crossOriginFailure = attemptFailures.find((failure) => isHotmailCrossOriginTokenError(failure.errorText));
+  if (crossOriginFailure) {
+    const error = new Error(
+      'Hotmail 令牌刷新失败：Azure AD 拒绝了浏览器发起的跨域令牌请求（AADSTS90023）。'
+      + ' 扩展已自动尝试兼容 `outlookEmail` 项目的刷新方式，但当前 client ID 仍未放行。'
+      + ' 请优先确认 Azure 应用注册已开启 SPA 或公共客户端能力；如果你刚更新了扩展，请重新加载扩展后再校验。'
+    );
     error.code = 'HOTMAIL_TOKEN_REFRESH_FAILED';
-    throw error;
+    return error;
   }
 
-  const expiresInSeconds = Math.max(60, Number(payload.expires_in || payload.expiresIn || 0) || 3600);
-  return normalizeHotmailAccount({
-    ...account,
-    accessToken: String(payload.access_token || ''),
-    refreshToken: String(payload.refresh_token || '').trim() || account.refreshToken,
-    expiresAt: Date.now() + expiresInSeconds * 1000,
-    status: 'authorized',
-    lastAuthAt: Date.now(),
-    lastError: '',
-  });
+  const summary = attemptFailures
+    .map((failure) => {
+      const label = failure.attemptLabel || failure.attemptId || 'unknown';
+      const errorText = String(failure.errorText || '').trim();
+      return errorText
+        ? `${label}: ${errorText}`
+        : `${label}: HTTP ${failure.status || 'unknown'}`;
+    })
+    .filter(Boolean)
+    .join('；');
+
+  const error = new Error(
+    summary
+      ? `Hotmail 令牌刷新失败：${summary}`
+      : `Hotmail 令牌刷新失败：请求未成功返回（超时阈值 ${Math.round(timeoutMs / 1000)} 秒）`
+  );
+  error.code = 'HOTMAIL_TOKEN_REFRESH_FAILED';
+  return error;
+}
+
+async function refreshHotmailAccessToken(account) {
+  if (!account?.email) {
+    throw new Error('Hotmail 账号缺少邮箱地址。');
+  }
+  if (!account?.clientId) {
+    throw new Error(`Hotmail 账号 ${account.email || account.id} 缺少客户端 ID。`);
+  }
+  if (!account?.refreshToken) {
+    throw new Error(`Hotmail 账号 ${account.email || account.id} 缺少刷新令牌（refresh token）。`);
+  }
+
+  const { timeoutMs, scopes, tokenUrl, tokenRefreshStrategies = [] } = getHotmailGraphRequestConfig();
+  const attempts = tokenRefreshStrategies.length
+    ? tokenRefreshStrategies
+    : [{
+      id: 'graph-legacy-consumers',
+      label: 'Graph delegated/consumers + native redirect',
+      tokenUrl,
+      scope: scopes.join(' '),
+      redirectUri: 'https://login.microsoftonline.com/common/oauth2/nativeclient',
+    }];
+  const failures = [];
+
+  try {
+    await ensureHotmailTokenHeaderRule();
+  } catch (err) {
+    console.warn(LOG_PREFIX, `Failed to prepare Hotmail token header rule: ${err?.message || err}`);
+  }
+
+  for (const attempt of attempts) {
+    try {
+      const result = await requestHotmailTokenRefreshAttempt(account, attempt, timeoutMs);
+      if (result.ok) {
+        const payload = result.payload || {};
+        const expiresInSeconds = Math.max(60, Number(payload.expires_in || payload.expiresIn || 0) || 3600);
+        return normalizeHotmailAccount({
+          ...account,
+          accessToken: String(payload.access_token || ''),
+          refreshToken: String(payload.refresh_token || '').trim() || account.refreshToken,
+          expiresAt: Date.now() + expiresInSeconds * 1000,
+          status: 'authorized',
+          lastAuthAt: Date.now(),
+          lastError: '',
+        });
+      }
+
+      failures.push({
+        attemptId: attempt.id,
+        attemptLabel: attempt.label,
+        status: result.status,
+        errorText: extractHotmailTokenErrorText(result.payload, result.text || `HTTP ${result.status}`),
+      });
+    } catch (err) {
+      failures.push({
+        attemptId: attempt.id,
+        attemptLabel: attempt.label,
+        status: 0,
+        errorText: err?.name === 'AbortError'
+          ? `请求超时（>${Math.round(timeoutMs / 1000)} 秒）`
+          : String(err?.message || err),
+      });
+    }
+  }
+
+  throw buildHotmailRefreshFailureError(failures, timeoutMs);
 }
 
 async function requestHotmailGraphMessages(account, mailbox = 'INBOX') {
@@ -825,16 +1207,18 @@ async function testHotmailAccountMailAccess(accountId) {
 
 async function pollHotmailVerificationCode(step, state, pollPayload = {}) {
   await addLog(`步骤 ${step}：正在确定 Hotmail 收信账号...`, 'info');
-  let account = await ensureHotmailAccountForFlow({
+  let selection = await ensureHotmailAccountForFlow({
     allowAllocate: true,
-    markUsed: false,
+    touchLastUsedAt: false,
     preferredAccountId: state.currentHotmailAccountId || null,
+    preferredAliasId: state.currentHotmailAliasId || null,
   });
-  await addLog(`步骤 ${step}：当前使用 Hotmail 账号 ${account.email} 轮询收件箱。`, 'info');
+  await addLog(`步骤 ${step}：当前使用 Hotmail 地址 ${selection.email} 轮询收件箱。`, 'info');
 
   const maxAttempts = Number(pollPayload.maxAttempts) || 5;
   const intervalMs = Number(pollPayload.intervalMs) || 3000;
   let lastError = null;
+  let sawTargetEmailMatch = false;
 
   function summarizeMessagesForLog(messages) {
     return (messages || [])
@@ -859,13 +1243,21 @@ async function pollHotmailVerificationCode(step, state, pollPayload = {}) {
     throwIfStopped();
     try {
       await addLog(`步骤 ${step}：正在轮询 Hotmail 邮件（${attempt}/${maxAttempts}）...`, 'info');
-      const fetchResult = await fetchHotmailMailboxMessages(account, HOTMAIL_MAILBOXES);
-      account = fetchResult.account;
+      const fetchResult = await fetchHotmailMailboxMessages(selection.account, HOTMAIL_MAILBOXES);
+      selection = {
+        account: fetchResult.account,
+        alias: findHotmailAlias(fetchResult.account, selection.alias?.id) || selection.alias,
+        email: getHotmailIdentityEmail(fetchResult.account, findHotmailAlias(fetchResult.account, selection.alias?.id) || selection.alias),
+      };
+      if (fetchResult.messages.some((message) => messageTargetsRecipient(message, selection.email))) {
+        sawTargetEmailMatch = true;
+      }
       const matchResult = pickVerificationMessageWithTimeFallback(fetchResult.messages, {
         afterTimestamp: pollPayload.filterAfterTimestamp || 0,
         senderFilters: pollPayload.senderFilters || [],
         subjectFilters: pollPayload.subjectFilters || [],
         excludeCodes: pollPayload.excludeCodes || [],
+        targetEmail: selection.email,
       });
       const match = matchResult.match;
 
@@ -898,6 +1290,13 @@ async function pollHotmailVerificationCode(step, state, pollPayload = {}) {
     if (attempt < maxAttempts) {
       await sleepWithStop(intervalMs);
     }
+  }
+
+  if (selection.account?.addressMode === HOTMAIL_PLUS_TAG_ADDRESS_MODE && !sawTargetEmailMatch) {
+    throw new Error(
+      `步骤 ${step}：Hotmail 收件箱始终没有命中当前别名 ${selection.email}。`
+      + ' 当前账号可能不支持 `+tag` 收信，请改用 direct 模式或改成真实 alias。'
+    );
   }
 
   throw lastError || new Error(`步骤 ${step}：未在 Hotmail 收件箱中找到新的匹配验证码。`);
@@ -1112,6 +1511,54 @@ async function closeLocalhostCallbackTabs(callbackUrl, options = {}) {
   }
 
   await addLog(`已关闭 ${matchedIds.length} 个匹配当前 OAuth callback 的 localhost 残留标签页。`, 'info');
+  return matchedIds.length;
+}
+
+function buildLocalhostCleanupPrefix(rawUrl) {
+  if (!isLocalhostOAuthCallbackUrl(rawUrl)) return '';
+  const parsed = parseUrlSafely(rawUrl);
+  if (!parsed) return '';
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (!segments.length) {
+    return parsed.origin;
+  }
+
+  return `${parsed.origin}/${segments[0]}`;
+}
+
+async function closeTabsByUrlPrefix(prefix, options = {}) {
+  if (!prefix) return 0;
+
+  const {
+    excludeTabIds = [],
+    excludeCallbackUrl = '',
+  } = options;
+  const excluded = new Set(excludeTabIds.filter(id => Number.isInteger(id)));
+  const excludedCallback = parseUrlSafely(excludeCallbackUrl);
+  const tabs = await chrome.tabs.query({});
+  const matchedIds = tabs
+    .filter((tab) => Number.isInteger(tab.id) && !excluded.has(tab.id))
+    .filter((tab) => {
+      if (!excludedCallback) {
+        return true;
+      }
+      const candidate = parseUrlSafely(tab.url);
+      if (!candidate) {
+        return true;
+      }
+      return !(
+        candidate.origin === excludedCallback.origin
+        && candidate.pathname === excludedCallback.pathname
+      );
+    })
+    .filter((tab) => typeof tab.url === 'string' && tab.url.startsWith(prefix))
+    .map((tab) => tab.id);
+
+  if (!matchedIds.length) return 0;
+
+  await chrome.tabs.remove(matchedIds).catch(() => { });
+  await addLog(`已关闭 ${matchedIds.length} 个匹配 ${prefix} 的 localhost 残留标签页。`, 'info');
   return matchedIds.length;
 }
 
@@ -1528,23 +1975,27 @@ async function reuseOrCreateTab(source, url, options = {}) {
 // ============================================================
 
 async function sendToContentScript(source, message, options = {}) {
+  throwIfStopped();
   const { responseTimeoutMs = getContentScriptResponseTimeoutMs(message) } = options;
   const registry = await getTabRegistry();
   const entry = registry[source];
 
   if (!entry || !entry.ready) {
+    throwIfStopped();
     console.log(LOG_PREFIX, `${source} not ready, queuing command`);
     return queueCommand(source, message);
   }
 
   // Verify tab is still alive
   const alive = await isTabAlive(source);
+  throwIfStopped();
   if (!alive) {
     // Tab was closed — queue the command, it will be sent when tab is reopened
     console.log(LOG_PREFIX, `${source} tab was closed, queuing command`);
     return queueCommand(source, message);
   }
 
+  throwIfStopped();
   console.log(LOG_PREFIX, `Sending to ${source} (tab ${entry.tabId}):`, message.type);
   return sendTabMessageWithTimeout(entry.tabId, source, message, responseTimeoutMs);
 }
@@ -2459,30 +2910,19 @@ async function handleMessage(message, sender) {
     }
 
     case 'SAVE_SETTING': {
-      const updates = {};
-      if (message.payload.panelMode !== undefined) updates.panelMode = message.payload.panelMode;
-      if (message.payload.vpsUrl !== undefined) updates.vpsUrl = message.payload.vpsUrl;
-      if (message.payload.vpsPassword !== undefined) updates.vpsPassword = message.payload.vpsPassword;
-      if (message.payload.localCpaStep9Mode !== undefined) updates.localCpaStep9Mode = normalizeLocalCpaStep9Mode(message.payload.localCpaStep9Mode);
-      if (message.payload.sub2apiUrl !== undefined) updates.sub2apiUrl = message.payload.sub2apiUrl;
-      if (message.payload.sub2apiEmail !== undefined) updates.sub2apiEmail = message.payload.sub2apiEmail;
-      if (message.payload.sub2apiPassword !== undefined) updates.sub2apiPassword = message.payload.sub2apiPassword;
-      if (message.payload.sub2apiGroupName !== undefined) updates.sub2apiGroupName = message.payload.sub2apiGroupName;
-      if (message.payload.customPassword !== undefined) updates.customPassword = message.payload.customPassword;
-      if (message.payload.autoRunSkipFailures !== undefined) updates.autoRunSkipFailures = Boolean(message.payload.autoRunSkipFailures);
-      if (message.payload.autoRunDelayEnabled !== undefined) updates.autoRunDelayEnabled = Boolean(message.payload.autoRunDelayEnabled);
-      if (message.payload.autoRunDelayMinutes !== undefined) updates.autoRunDelayMinutes = normalizeAutoRunDelayMinutes(message.payload.autoRunDelayMinutes);
-      if (message.payload.mailProvider !== undefined) updates.mailProvider = message.payload.mailProvider;
-      if (message.payload.emailGenerator !== undefined) updates.emailGenerator = normalizeEmailGenerator(message.payload.emailGenerator);
-      if (message.payload.inbucketHost !== undefined) updates.inbucketHost = message.payload.inbucketHost;
-      if (message.payload.inbucketMailbox !== undefined) updates.inbucketMailbox = message.payload.inbucketMailbox;
-      if (message.payload.cloudflareDomain !== undefined) updates.cloudflareDomain = normalizeCloudflareDomain(message.payload.cloudflareDomain);
-      if (message.payload.cloudflareDomains !== undefined) updates.cloudflareDomains = Array.isArray(message.payload.cloudflareDomains)
-        ? message.payload.cloudflareDomains.map(domain => normalizeCloudflareDomain(domain)).filter(Boolean)
-        : [];
+      const updates = buildPersistentSettingsPayload(message.payload || {});
       await setPersistentSettings(updates);
       await setState(updates);
       return { ok: true };
+    }
+
+    case 'EXPORT_SETTINGS': {
+      return { ok: true, ...(await exportSettingsBundle()) };
+    }
+
+    case 'IMPORT_SETTINGS': {
+      const state = await importSettingsBundle(message.payload?.config || null);
+      return { ok: true, state };
     }
 
     case 'UPSERT_HOTMAIL_ACCOUNT': {
@@ -2501,17 +2941,21 @@ async function handleMessage(message, sender) {
     }
 
     case 'SELECT_HOTMAIL_ACCOUNT': {
-      const account = await setCurrentHotmailAccount(String(message.payload?.accountId || ''), {
-        markUsed: false,
+      const selection = await setCurrentHotmailIdentity(String(message.payload?.accountId || ''), {
+        aliasId: String(message.payload?.aliasId || '') || null,
         syncEmail: true,
+        touchLastUsedAt: false,
+        preferNextAvailable: !message.payload?.aliasId,
+        allowUsedFallback: Boolean(message.payload?.aliasId),
       });
-      return { ok: true, account };
+      return { ok: true, account: selection.account, alias: selection.alias, email: selection.email };
     }
 
     case 'PATCH_HOTMAIL_ACCOUNT': {
       const account = await patchHotmailAccount(
         String(message.payload?.accountId || ''),
-        message.payload?.updates || {}
+        message.payload?.updates || {},
+        { aliasId: String(message.payload?.aliasId || '') || null }
       );
       return { ok: true, account };
     }
@@ -2521,7 +2965,6 @@ async function handleMessage(message, sender) {
       const accountId = String(message.payload?.accountId || '');
       try {
         const result = await verifyHotmailAccount(accountId);
-        await setCurrentHotmailAccount(result.account.id, { markUsed: false, syncEmail: true });
         await addLog(`Hotmail 账号 ${result.account.email} 校验通过，可直接用于收信。`, 'ok');
         return { ok: true, account: result.account, messageCount: result.messageCount };
       } catch (err) {
@@ -2657,16 +3100,23 @@ async function handleStepData(step, payload) {
         await closeLocalhostCallbackTabs(payload.localhostUrl);
       }
       const latestState = await getState();
-      if (latestState.currentHotmailAccountId && isHotmailProvider(latestState)) {
+      if (latestState.currentHotmailAccountId && latestState.currentHotmailAliasId && isHotmailProvider(latestState)) {
+        const currentAccount = findHotmailAccount(latestState.hotmailAccounts, latestState.currentHotmailAccountId);
+        const currentAlias = currentAccount ? findHotmailAlias(currentAccount, latestState.currentHotmailAliasId) : null;
         await patchHotmailAccount(latestState.currentHotmailAccountId, {
           used: true,
           lastUsedAt: Date.now(),
+        }, {
+          aliasId: latestState.currentHotmailAliasId,
         });
-        await addLog('当前 Hotmail 账号已自动标记为已用。', 'ok');
+        await addLog(`当前 Hotmail 地址 ${getHotmailIdentityEmail(currentAccount, currentAlias)} 已自动标记为已用。`, 'ok');
+        await clearCurrentHotmailSelection(latestState, { syncEmail: true });
       }
       const localhostPrefix = buildLocalhostCleanupPrefix(payload.localhostUrl);
       if (localhostPrefix) {
-        await closeTabsByUrlPrefix(localhostPrefix);
+        await closeTabsByUrlPrefix(localhostPrefix, {
+          excludeCallbackUrl: payload.localhostUrl,
+        });
       }
       break;
     }
@@ -2890,17 +3340,24 @@ function getEmailGeneratorLabel(generator) {
 }
 
 function generateCloudflareAliasLocalPart() {
-  const now = new Date();
-  const stamp = [
-    now.getFullYear(),
-    String(now.getMonth() + 1).padStart(2, '0'),
-    String(now.getDate()).padStart(2, '0'),
-    String(now.getHours()).padStart(2, '0'),
-    String(now.getMinutes()).padStart(2, '0'),
-    String(now.getSeconds()).padStart(2, '0'),
-  ].join('');
-  const randomPart = String(Math.floor(Math.random() * 900) + 100);
-  return `user${stamp}${randomPart}`.toLowerCase();
+  const letters = 'abcdefghijklmnopqrstuvwxyz';
+  const digits = '0123456789';
+  const chars = [];
+
+  for (let i = 0; i < 6; i++) {
+    chars.push(letters[Math.floor(Math.random() * letters.length)]);
+  }
+
+  for (let i = 0; i < 4; i++) {
+    chars.push(digits[Math.floor(Math.random() * digits.length)]);
+  }
+
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+
+  return chars.join('');
 }
 
 async function fetchCloudflareEmail(state, options = {}) {
@@ -2997,13 +3454,13 @@ async function resumeAutoRunIfWaitingForEmail(options = {}) {
 async function ensureAutoEmailReady(targetRun, totalRuns, attemptRuns) {
   const currentState = await getState();
   if (isHotmailProvider(currentState)) {
-    const account = await ensureHotmailAccountForFlow({
+    const selection = await ensureHotmailAccountForFlow({
       allowAllocate: true,
-      markUsed: true,
+      touchLastUsedAt: true,
       preferredAccountId: null,
     });
-    await addLog(`=== 目标 ${targetRun}/${totalRuns} 轮：已分配 Hotmail 账号 ${account.email}（第 ${attemptRuns} 次尝试）===`, 'ok');
-    return account.email;
+    await addLog(`=== 目标 ${targetRun}/${totalRuns} 轮：已分配 Hotmail 地址 ${selection.email}（第 ${attemptRuns} 次尝试）===`, 'ok');
+    return selection.email;
   }
 
   if (currentState.email) {
@@ -3513,12 +3970,13 @@ async function executeStep2(state) {
 async function executeStep3(state) {
   let resolvedEmail = state.email;
   if (isHotmailProvider(state)) {
-    const account = await ensureHotmailAccountForFlow({
+    const selection = await ensureHotmailAccountForFlow({
       allowAllocate: true,
-      markUsed: true,
+      touchLastUsedAt: true,
       preferredAccountId: state.currentHotmailAccountId || null,
+      preferredAliasId: state.currentHotmailAliasId || null,
     });
-    resolvedEmail = account.email;
+    resolvedEmail = selection.email;
   }
 
   if (!resolvedEmail) {
@@ -3630,13 +4088,17 @@ function getVerificationPollPayload(step, state, overrides = {}) {
 }
 
 async function requestVerificationCodeResend(step) {
+  throwIfStopped();
   const signupTabId = await getTabId('signup-page');
   if (!signupTabId) {
     throw new Error('认证页面标签页已关闭，无法重新请求验证码。');
   }
 
+  throwIfStopped();
   await chrome.tabs.update(signupTabId, { active: true });
+  throwIfStopped();
   await addLog(`步骤 ${step}：正在请求新的${getVerificationCodeLabel(step)}验证码...`, 'warn');
+  throwIfStopped();
 
   const result = await sendToContentScript('signup-page', {
     type: 'RESEND_VERIFICATION_CODE',
@@ -3683,6 +4145,7 @@ async function pollFreshVerificationCode(step, state, mail, pollOverrides = {}) 
   const maxRounds = pollOverrides.maxRounds || VERIFICATION_POLL_MAX_ROUNDS;
 
   for (let round = 1; round <= maxRounds; round++) {
+    throwIfStopped();
     if (round > 1) {
       await requestVerificationCodeResend(step);
     }
@@ -3722,6 +4185,9 @@ async function pollFreshVerificationCode(step, state, mail, pollOverrides = {}) 
 
       return result;
     } catch (err) {
+      if (isStopError(err)) {
+        throw err;
+      }
       lastError = err;
       await addLog(`步骤 ${step}：${err.message}`, 'warn');
       if (round < maxRounds) {
@@ -3783,7 +4249,7 @@ async function resolveVerificationStep(step, state, mail, options = {}) {
       await requestVerificationCodeResend(step);
       await addLog(`步骤 ${step}：已先请求一封新的${getVerificationCodeLabel(step)}验证码，再开始轮询邮箱。`, 'warn');
     } catch (err) {
-      if (step === 7 && isStep7RestartFromStep6Error(err)) {
+      if (isStopError(err) || (step === 7 && isStep7RestartFromStep6Error(err))) {
         throw err;
       }
       await addLog(`步骤 ${step}：首次重新获取验证码失败：${err.message}，将继续使用当前时间窗口轮询。`, 'warn');
@@ -3804,7 +4270,9 @@ async function resolveVerificationStep(step, state, mail, options = {}) {
       filterAfterTimestamp: nextFilterAfterTimestamp ?? undefined,
     });
 
+    throwIfStopped();
     await addLog(`步骤 ${step}：已获取${getVerificationCodeLabel(step)}验证码：${result.code}`);
+    throwIfStopped();
     const submitResult = await submitVerificationCode(step, result.code);
 
     if (submitResult.invalidCode) {
@@ -3843,6 +4311,7 @@ async function executeStep4(state) {
   }
 
   await chrome.tabs.update(signupTabId, { active: true });
+  throwIfStopped();
   await addLog('步骤 4：正在确认注册验证码页面是否就绪，必要时自动恢复密码页超时报错...');
   const prepareResult = await sendToContentScriptResilient(
     'signup-page',
@@ -3870,6 +4339,7 @@ async function executeStep4(state) {
     return;
   }
 
+  throwIfStopped();
   if (mail.provider === HOTMAIL_PROVIDER) {
     await addLog(`步骤 4：正在通过 ${mail.label} 轮询验证码...`);
   } else {
@@ -3981,6 +4451,7 @@ async function runStep7Attempt(state) {
     await reuseOrCreateTab('signup-page', state.oauthUrl);
   }
 
+  throwIfStopped();
   await addLog('步骤 7：正在准备认证页，必要时切换到一次性验证码登录...');
   const prepareResult = await sendToContentScript('signup-page', {
     type: 'PREPARE_LOGIN_CODE',
@@ -3998,6 +4469,7 @@ async function runStep7Attempt(state) {
     throw new Error(prepareResult.error);
   }
 
+  throwIfStopped();
   if (mail.provider === HOTMAIL_PROVIDER) {
     await addLog(`步骤 7：正在通过 ${mail.label} 轮询验证码...`);
   } else {
